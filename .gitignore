@@ -1,0 +1,10 @@
+.env
+__pycache__/
+*.pyc
+*.db
+data/pool_cache.json
+data/health_cache.json
+data/arena_cache.json
+data/full_scan_results.json
+data/dynamic_providers.json
+data/providers/

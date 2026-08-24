@@ -1,0 +1,57 @@
+# model_broker/pyproject.toml
+# Validacion: este archivo se valida ejecutando test_pyproject.py
+# que verifica: parseo TOML correcto, campos obligatorios presentes,
+# dependencias declaradas, entry point registrado.
+[build-system]
+requires = ["setuptools>=68.0", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "model-broker"
+version = "0.1.0"
+description = "Orquestador central de modelos LLM: descubre, cataloga, evalua y rankea modelos de multiples proveedores."
+readme = "README.md"
+requires-python = ">=3.10"
+license = {text = "MIT"}
+authors = [
+    {name = "model_broker team"}
+]
+keywords = ["llm", "model-broker", "model-selection", "arena-ranking", "provider-aggregation"]
+classifiers = [
+    "Development Status :: 3 - Alpha",
+    "Intended Audience :: Developers",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.10",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Topic :: Software Development :: Libraries :: Python Modules",
+]
+
+dependencies = [
+    "requests>=2.28",
+    "fastapi>=0.100",
+    "uvicorn[standard]>=0.22",
+]
+
+[project.optional-dependencies]
+arena = [
+    "datasets>=2.14",
+    "pyarrow>=12.0",
+]
+dev = [
+    "pytest>=7.0",
+    "ruff>=0.1",
+]
+
+[project.scripts]
+model-broker = "model_broker.app:main"
+
+[tool.setuptools.packages.find]
+include = ["model_broker*"]
+
+[tool.ruff]
+target-version = "py310"
+line-length = 120
+
+[tool.ruff.lint]
+select = ["E", "F", "W", "I"]
