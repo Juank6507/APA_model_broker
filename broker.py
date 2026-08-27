@@ -918,6 +918,7 @@ class ModelBroker:
         estimated_tokens: int = 0,
         priority: str = "quality",
         on_switch_messages: Optional[Callable] = None,
+        on_model_selected: Optional[Callable[[str, str], None]] = None,
         preferred_capabilities: Optional[List[str]] = None,
     ) -> Dict[str, Any]:
         """Llama a un modelo LLM.
@@ -956,6 +957,10 @@ class ModelBroker:
                 y se intenta con otro. Recibe los mensajes originales y
                 retorna los mensajes a enviar (ej: un resumen comprimido
                 de la conversación para ahorrar tokens de contexto).
+            on_model_selected: Callable[[str, str], None] opcional (v7.3).
+                Si se proporciona, se invoca inmediatamente cuando se
+                selecciona un modelo (antes de la llamada API).
+                Recibe (provider, model_id).
             preferred_capabilities: Lista de capacidades preferidas (v7.3).
                 Si se proporciona con task_type, los modelos que tengan
                 alguna de estas capacidades se colocan al inicio de la
@@ -996,6 +1001,13 @@ class ModelBroker:
             max_attempts = min(max_fallbacks + 1, len(entries))
 
             for attempt_idx, entry in enumerate(entries[:max_attempts]):
+                # Notificar modelo seleccionado inmediatamente
+                if on_model_selected:
+                    try:
+                        on_model_selected(entry.provider, entry.model_id)
+                    except Exception:
+                        pass
+
                 # Si cambiamos de modelo y hay callback de resumen, usarlo
                 attempt_msgs = on_switch_messages(messages) if (
                     attempt_idx >= 1 and on_switch_messages
@@ -1067,6 +1079,13 @@ class ModelBroker:
                         "http_status": None,
                     })
 
+                # Notificar modelo seleccionado inmediatamente
+                if on_model_selected:
+                    try:
+                        on_model_selected(provider_name, model_id)
+                    except Exception:
+                        pass
+
                 t0 = time.time()
                 result = prov.call(base_id, messages, max_tokens=max_tokens,
                                    temperature=temperature)
@@ -1114,6 +1133,13 @@ class ModelBroker:
             max_attempts = min(max_fallbacks + 1, len(entries_sorted))
 
             for entry in entries_sorted[:max_attempts]:
+                # Notificar modelo seleccionado inmediatamente
+                if on_model_selected:
+                    try:
+                        on_model_selected(entry.provider, entry.model_id)
+                    except Exception:
+                        pass
+
                 result = self._call_entry(entry, messages, max_tokens, temperature)
                 last_result = result
                 attempts += 1

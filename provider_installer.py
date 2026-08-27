@@ -1255,9 +1255,54 @@ import re as _re
 _RESEARCH_CACHE: Dict[str, dict] = {}
 _RESEARCH_CACHE_TTL = 7200  # 2 horas
 
-# Cache de descubrimientos (persistente hasta la proxima llamada a discover_providers)
+# Cache de descubrimientos (se limpia al iniciar nueva búsqueda)
 _DISCOVERED_PROVIDERS: List[dict] = []
 _DISCOVERED_HAS_DATA: bool = False
+
+# A-04: Idioma de la aplicación (preparado para LP-01 multi-idioma)
+_APP_LANGUAGE = "es"
+
+# A-03: Caché de modelo de sesión (formato "provider/model_id" o None)
+_SESSION_MODEL_CACHE: Optional[str] = None
+
+# R-15: Persistencia de descubrimientos
+_DISCOVERED_FILE = _find_project_data_dir() / "discovered_providers.json"
+
+
+def save_discovered_providers() -> None:
+    """Guarda los proveedores descubiertos y el modelo de sesión en archivo."""
+    try:
+        data = {
+            "discovered": _DISCOVERED_PROVIDERS,
+            "session_model": _SESSION_MODEL_CACHE,
+            "app_language": _APP_LANGUAGE,
+        }
+        _DISCOVERED_FILE.write_text(
+            json.dumps(data, indent=2, ensure_ascii=False),
+            encoding="utf-8"
+        )
+    except Exception as e:
+        logger.warning(f"No se pudo guardar descubrimientos: {e}")
+
+
+def load_discovered_providers() -> Dict[str, Any]:
+    """Carga proveedores descubiertos desde archivo.
+
+    Retorna dict con 'discovered' (lista), 'session_model' (str o None)
+    y 'app_language' (str). Si el archivo no existe, retorna datos vacíos.
+    """
+    if not _DISCOVERED_FILE.exists():
+        return {"discovered": [], "session_model": None, "app_language": _APP_LANGUAGE}
+    try:
+        data = json.loads(_DISCOVERED_FILE.read_text(encoding="utf-8"))
+        return {
+            "discovered": data.get("discovered", []),
+            "session_model": data.get("session_model"),
+            "app_language": data.get("app_language", _APP_LANGUAGE),
+        }
+    except Exception as e:
+        logger.warning(f"No se pudo cargar descubrimientos: {e}")
+        return {"discovered": [], "session_model": None, "app_language": _APP_LANGUAGE}
 
 
 def _flatten_value(val) -> str:
@@ -1296,57 +1341,160 @@ def _flatten_value(val) -> str:
     return str(val)
 
 
-def research_provider(catalog_name: str, force: bool = False,
-                     provider_info: dict = None) -> Dict[str, Any]:
-    """Usa el mejor modelo disponible en MB para investigar un proveedor.
+# ===========================================================================
+# A-01/A-02/A-03/A-04: ProviderResearcher — Unificación OOP
+# ===========================================================================
 
-    El modelo se selecciona DINÁMICAMENTE (no hardcodeado) buscando el
-    mejor modelo con capacidad de búsqueda web del pool.
-    Todo se retorna como TEXTO PLANO para evitar [object Object] en la UI.
-    Toda la documentación se pide en español.
+class ProviderResearcher:
+    """Investigación unificada de proveedores (OOP).
+
+    Unifica los dos caminos de investigación (discover por candidato y
+    «Investigar con IA» individual) en un solo método research().
+    Usa la misma estructura de datos que el catálogo de proveedores (A-02).
+    Emplea el idioma de la aplicación en los prompts (A-04).
+    Gestiona el caché de modelo de sesión (A-03).
     """
-    global _RESEARCH_CACHE
 
-    # Check cache
-    cache_key = catalog_name
-    if not force and cache_key in _RESEARCH_CACHE:
-        cached = _RESEARCH_CACHE[cache_key]
-        if time.time() - cached["timestamp"] < _RESEARCH_CACHE_TTL:
-            cached["data"]["from_cache"] = True
-            return cached["data"]
+    LANG_NAMES = {"es": "español", "en": "english", "pt": "português", "fr": "français"}
 
-    # Obtener info del proveedor
-    if provider_info:
-        display_name = provider_info.get("display_name", catalog_name)
-        base_url = provider_info.get("base_url", "")
-        api_type = provider_info.get("api_type", "openai_compat")
-    else:
-        lookup = get_catalog_entry(catalog_name)
-        if not lookup:
-            return {"success": False, "provider_name": catalog_name,
-                    "error": f"Proveedor '{catalog_name}' no encontrado",
-                    "research": None, "model_used": None}
-        entry, api_type = lookup
-        display_name = entry.get("display_name", catalog_name)
-        base_url = entry.get("base_url", "")
+    def __init__(self, app_language: str = "es"):
+        self._lang = app_language
+        self._lang_name = self.LANG_NAMES.get(app_language, app_language)
 
-    # Delegar seleccion al broker con preferencia web_search (cascada automatica)
-    logger.info(f"research_provider({catalog_name}): delegando al broker con preferencia web_search")
+    # ---- A-01: único camino de investigación ----
 
-    # Prompt — pedir TEXTO PLANO, no JSON con objetos anidados
-    prompt = f"""Investiga el proveedor de IA \"{display_name}\" para integrarlo en Model Broker.
+    def research(self, name: str, display_name: str = "", base_url: str = "",
+                 website: str = "", api_type: str = "openai_compat",
+                 force: bool = False, broker=None,
+                 on_model_selected=None) -> Dict[str, Any]:
+        """Investiga un proveedor y retorna resultado estructurado.
+
+        Este es el único método de investigación. Tanto el flujo de
+        descubrimiento (por cada candidato) como el botón «Investigar con IA»
+        pasan por aquí.
+
+        Retorna dict con:
+          success, provider_name, research (dict en formato catálogo),
+          model_used, provider, error, from_cache, model_count
+        """
+        global _RESEARCH_CACHE, _SESSION_MODEL_CACHE
+
+        cache_key = name
+        if not force and cache_key in _RESEARCH_CACHE:
+            cached = _RESEARCH_CACHE[cache_key]
+            if time.time() - cached["timestamp"] < _RESEARCH_CACHE_TTL:
+                data = cached["data"].copy()
+                data["from_cache"] = True
+                # A-03: notificar modelo de la sesión aunque sea caché
+                if _SESSION_MODEL_CACHE and on_model_selected:
+                    _safe_notify_session_model(_SESSION_MODEL_CACHE, on_model_selected)
+                return data
+
+        display = display_name or name
+        website = website or base_url
+
+        # A-04: prompt en el idioma de la aplicación
+        prompt = self._build_prompt(display, base_url, website, api_type)
+        system_msg = self._build_system_msg()
+
+        if broker is None:
+            from model_broker.broker import ModelBroker
+            broker = ModelBroker()
+
+        # A-03: reutilizar modelo de sesión si existe
+        call_kwargs: Dict[str, Any] = {
+            "task_type": "analysis",
+            "messages": [
+                {"role": "system", "content": system_msg},
+                {"role": "user", "content": prompt},
+            ],
+            "preferred_capabilities": ["web_search", "search", "browse", "grounding"],
+            "max_tokens": 4000,
+            "temperature": 0.3,
+            "max_fallbacks": 3,
+            "on_model_selected": on_model_selected,
+        }
+        if _SESSION_MODEL_CACHE:
+            call_kwargs["model_id"] = _SESSION_MODEL_CACHE
+
+        try:
+            result = broker.call(**call_kwargs)
+
+            if result.get("success") and result.get("content"):
+                content = result["content"].strip()
+                model_used = result.get("model_used", "")
+                provider_used = result.get("provider", "")
+
+                # A-03: guardar modelo de sesión en formato completo
+                if model_used:
+                    if provider_used:
+                        _SESSION_MODEL_CACHE = provider_used + "/" + model_used
+                    else:
+                        _SESSION_MODEL_CACHE = model_used
+
+                # Parsear con el método unificado
+                research_data = self._parse(content, base_url)
+
+                # A-02: convertir a formato catálogo
+                provider_fmt = self._to_provider_format(
+                    name, display, research_data, base_url, api_type
+                )
+
+                response = {
+                    "success": True,
+                    "provider_name": name,
+                    "research": research_data,
+                    "provider_info": provider_fmt,
+                    "model_used": model_used,
+                    "provider": provider_used,
+                    "error": None,
+                    "from_cache": False,
+                    "model_count": _count_models(research_data.get("models_available", "")),
+                }
+
+                _RESEARCH_CACHE[cache_key] = {
+                    "timestamp": time.time(),
+                    "data": response,
+                }
+                return response
+            else:
+                error = result.get("error", "Respuesta vacía")
+                model_used = result.get("model_used", "")
+                return {"success": False, "provider_name": name,
+                        "research": None, "provider_info": None,
+                        "model_used": model_used, "provider": None,
+                        "error": error, "from_cache": False, "model_count": 0}
+
+        except Exception as e:
+            logger.error(f"ProviderResearcher.research({name}): error: {e}")
+            return {"success": False, "provider_name": name,
+                    "research": None, "provider_info": None,
+                    "model_used": None, "provider": None,
+                    "error": str(e), "from_cache": False, "model_count": 0}
+
+    # ---- A-04: prompts en idioma de la aplicación ----
+
+    def _build_system_msg(self) -> str:
+        return (f"Eres un asistente técnico especializado en APIs de IA. "
+                f"Respondes SIEMPRE en {self._lang_name}. "
+                f"Devuelves SOLO texto plano con los campos indicados.")
+
+    def _build_prompt(self, display_name: str, base_url: str,
+                       website: str, api_type: str) -> str:
+        return f"""Investiga el proveedor de IA \"{display_name}\" para integrarlo en Model Broker.
 
 DATOS QUE TENEMOS:
 - Nombre: {display_name}
 - Tipo de API: {api_type}
 - Base URL conocida: {base_url}
+- Sitio web: {website}
 
 BUSCA EN LA WEB la información más actualizada (2025-2026) y responde
 EXACTAMENTE con este formato (cada campo en texto plano, SIN objetos JSON,
 SIN arrays de objetos, solo texto separado por comas o viñetas):
 
 OBTENER_KEY: URL exacta y actualizada para crear cuenta u obtener API key
-PASOS: Pasos numerados 1-2-3 para registrar y obtener la API key, en español
+PASOS: Pasos numerados 1-2-3 para registrar y obtener la API key, en {self._lang_name}
 ENV_KEY: Variable de entorno exacta que se debe configurar (ej: ANTHROPIC_API_KEY)
 BASE_URL: Base URL exacta del endpoint API (sin trailing slash)
 TIER_FREE: Información del tier gratuito: si existe, límites, modelos incluidos, duración
@@ -1356,170 +1504,222 @@ MODELOS: Lista de modelos principales disponibles, en texto plano separados por 
 PRECIOS: Estructura de precios en texto plano.
   Ejemplo: GPT-4o: $2.50/1M input, $10/1M output.
   NUNCA devuelvas objetos.
-TIPS: Consejos para la integración: rate limits, regiones, requerimientos especiales, en español
-PROBLEMAS: Problemas comunes: geo-bloqueos, cambios recientes, limitaciones, en español
+TIPS: Consejos para la integración: rate limits, regiones, requerimientos especiales, en {self._lang_name}
+PROBLEMAS: Problemas comunes: geo-bloqueos, cambios recientes, limitaciones, en {self._lang_name}
 
 REGLAS IMPORTANTES:
 1. Busca la información más reciente posible (2025-2026).
 2. Los links deben ser URLs exactas y funcionales.
 3. MODELOS y PRECIOS deben ser TEXTO PLANO separados por comas,
    NUNCA objetos JSON ni arrays de objetos.
-4. Todo debe estar en español.
+4. Todo debe estar en {self._lang_name}.
 5. Si hay geo-bloqueo, menciónalo en PROBLEMAS.
 6. Responde SOLO con los campos indicados, sin texto adicional."""
 
-    try:
-        from model_broker.broker import ModelBroker
-        broker = ModelBroker()
+    # ---- Parsing unificado ----
 
-        result = broker.call(
-            task_type="analysis",
-            messages=[
-                {"role": "system", "content": "Eres un asistente técnico especializado en APIs de IA. Respondes SIEMPRE en español. Devuelves SOLO texto plano con los campos indicados. NUNCA devuelves JSON, objetos ni arrays de objetos en MODELOS ni PRECIOS. Usa texto separado por comas."},
-                {"role": "user", "content": prompt},
-            ],
-            preferred_capabilities=["web_search", "search", "browse", "grounding"],
-            max_tokens=4000,
-            temperature=0.3,
-            max_fallbacks=3,
-        )
+    @staticmethod
+    def _parse(text: str, fallback_base_url: str = "") -> Dict[str, str]:
+        """Parsea la respuesta de investigación en campos estructurados.
 
-        if result.get("success") and result.get("content"):
-            content = result["content"].strip()
-            model_used = result.get("model_used", "")
+        Busca cada campo de forma independiente.
+        Fallback: intentar como JSON.
+        Siempre retorna todos los campos (vacíos si no se encuentran).
+        """
+        fields = {}
 
-            # Parsear la respuesta de texto plano por campos
-            research_data = _parse_research_text(content, base_url)
-
-            response = {
-                "success": True,
-                "provider_name": catalog_name,
-                "research": research_data,
-                "model_used": model_used,
-                "error": None,
-                "from_cache": False,
-            }
-
-            # Cache
-            _RESEARCH_CACHE[cache_key] = {
-                "timestamp": time.time(),
-                "data": response,
-            }
-
-            logger.info(f"Research completado para {catalog_name} usando {model_used}")
-            return response
-        else:
-            error = result.get("error", "Respuesta vacía")
-            model_used_fail = result.get("model_used", "")
-            return {"success": False, "provider_name": catalog_name,
-                    "research": None, "model_used": model_used_fail, "error": error}
-
-    except Exception as e:
-        logger.error(f"Research {catalog_name}: error: {e}")
-        return {"success": False, "provider_name": catalog_name,
-                "research": None, "model_used": None, "error": str(e)}
-
-
-def _parse_research_text(text: str, fallback_base_url: str = "") -> Dict[str, str]:
-    """Parsea la respuesta de texto plano del modelo en campos estructurados.
-
-    Cada campo está en formato CLAVE: valor (multilinea hasta el próximo campo).
-    """
-    fields = {}
-
-    # Patrones de campo (case insensitive)
-    field_names = [
-        "OBTENER_KEY", "PASOS", "ENV_KEY", "BASE_URL",
-        "TIER_FREE", "MODELOS", "PRECIOS", "TIPS", "PROBLEMAS",
-    ]
-    # Construir regex: cada campo captura todo hasta el siguiente campo
-    pattern_str = "(?i)"
-    for i, name in enumerate(field_names):
-        next_names = field_names[i+1:] if i < len(field_names) - 1 else []
-        if next_names:
-            next_alt = "|".join(_re.escape(n) for n in next_names)
-            pattern_str += rf"{_re.escape(name)}\s*:\s*(.+?)(?=\n\s*(?:{next_alt})\s*:)"
-        else:
-            pattern_str += rf"{_re.escape(name)}\s*:\s*(.+)"
-
-    match = _re.search(pattern_str, text, _re.DOTALL)
-    if match:
-        for i, name in enumerate(field_names):
-            group_val = match.group(i + 1)
-            if group_val:
-                value = group_val.strip()
+        field_names = [
+            "OBTENER_KEY", "PASOS", "ENV_KEY", "BASE_URL",
+            "TIER_FREE", "MODELOS", "PRECIOS", "TIPS", "PROBLEMAS",
+        ]
+        all_alt = "|".join(_re.escape(n) for n in field_names)
+        for name in field_names:
+            pat = rf"(?i){_re.escape(name)}\s*:\s*(.+?)(?=\n(?:{all_alt})\s*:|$)"
+            m = _re.search(pat, text, _re.DOTALL)
+            if m:
+                value = m.group(1).strip()
                 value = _re.sub(r'```[\s\S]*?```', '', value).strip()
                 value = value.replace('```', '').strip()
                 fields[name] = value
+        # Fallback: si no se parseó nada, intentar como JSON
+        if not fields:
+            json_str = text
+            if "```" in json_str:
+                m = _re.search(r'```(?:json)?\s*([\s\S]*?)```', json_str)
+                if m:
+                    json_str = m.group(1).strip()
+            try:
+                data = json.loads(json_str)
+                if isinstance(data, dict):
+                    key_map = {
+                        "signup_url": "OBTENER_KEY",
+                        "signup_steps": "PASOS",
+                        "config_env_key": "ENV_KEY",
+                        "config_base_url": "BASE_URL",
+                        "free_tier": "TIER_FREE",
+                        "models_available": "MODELOS",
+                        "pricing": "PRECIOS",
+                        "tips": "TIPS",
+                        "known_issues": "PROBLEMAS",
+                    }
+                    for eng, esp in key_map.items():
+                        if eng in data:
+                            fields[esp] = _flatten_value(data[eng])
+            except (json.JSONDecodeError, ValueError):
+                pass
 
-    # Fallback: si no se parseó nada, intentar como JSON
-    if not fields:
-        json_str = text
-        if "```" in json_str:
-            m = _re.search(r'```(?:json)?\s*([\s\S]*?)```', json_str)
-            if m:
-                json_str = m.group(1).strip()
-        try:
-            data = json.loads(json_str)
-            if isinstance(data, dict):
-                key_map = {
-                    "signup_url": "OBTENER_KEY",
-                    "signup_steps": "PASOS",
-                    "config_env_key": "ENV_KEY",
-                    "config_base_url": "BASE_URL",
-                    "free_tier": "TIER_FREE",
-                    "models_available": "MODELOS",
-                    "pricing": "PRECIOS",
-                    "tips": "TIPS",
-                    "known_issues": "PROBLEMAS",
-                }
-                for eng, esp in key_map.items():
-                    if eng in data:
-                        fields[esp] = _flatten_value(data[eng])
-        except (json.JSONDecodeError, ValueError):
-            pass
+        mapped = {
+            "signup_url": fields.get("OBTENER_KEY", ""),
+            "signup_steps": fields.get("PASOS", ""),
+            "config_env_key": fields.get("ENV_KEY", ""),
+            "config_base_url": fields.get("BASE_URL", fallback_base_url),
+            "free_tier": fields.get("TIER_FREE", ""),
+            "models_available": fields.get("MODELOS", ""),
+            "pricing": fields.get("PRECIOS", ""),
+            "tips": fields.get("TIPS", ""),
+            "known_issues": fields.get("PROBLEMAS", ""),
+        }
+        return mapped
 
-    # Mapear nombres internos
-    mapped = {
-        "signup_url": fields.get("OBTENER_KEY", ""),
-        "signup_steps": fields.get("PASOS", ""),
-        "config_env_key": fields.get("ENV_KEY", ""),
-        "config_base_url": fields.get("BASE_URL", fallback_base_url),
-        "free_tier": fields.get("TIER_FREE", ""),
-        "models_available": fields.get("MODELOS", ""),
-        "pricing": fields.get("PRECIOS", ""),
-        "tips": fields.get("TIPS", ""),
-        "known_issues": fields.get("PROBLEMAS", ""),
-    }
-    return mapped
+    # ---- A-02: convertir a formato catálogo ----
 
+    @staticmethod
+    def _to_provider_format(name: str, display_name: str,
+                              research: Dict[str, str],
+                              base_url: str = "",
+                              api_type: str = "openai_compat") -> dict:
+        """Convierte resultado de investigación a la estructura del catálogo.
 
-def discover_providers(progress_callback=None) -> Dict[str, Any]:
-    """Usa el mejor modelo con web search de MB para descubrir proveedores de IA.
-
-    Retorna una lista de proveedores descubiertos dinámicamente.
-    El modelo se selecciona DINÁMICAMENTE del pool de MB.
-    Cache persistente hasta la proxima llamada a esta funcion.
-
-    Args:
-        progress_callback: callable(str) — se llama cuando se selecciona el modelo.
-    """
-    global _DISCOVERED_PROVIDERS, _DISCOVERED_HAS_DATA
-
-    # Cache persistente: solo si ya hay datos
-    if _DISCOVERED_HAS_DATA and _DISCOVERED_PROVIDERS:
+        La estructura resultante es compatible con los proveedores instalados
+        y disponibles: name, display_name, base_url, env_key, prefix, etc.
+        """
+        env_key = research.get("config_env_key", "")
+        prefix = (env_key.replace("_API_KEY", "").replace("_KEY", "")
+                  if env_key else name[:3].upper())
         return {
-            "success": True,
-            "providers": _DISCOVERED_PROVIDERS,
-            "from_cache": True,
-            "model_used": _DISCOVERED_PROVIDERS[0].get("_model_used", "") if _DISCOVERED_PROVIDERS else "",
+            "name": name,
+            "display_name": display_name,
+            "base_url": research.get("config_base_url", base_url),
+            "env_key": env_key,
+            "prefix": prefix[:3].upper(),
+            "confidence": 68,
+            "docs_url": "",  # B-02: se genera desde la investigación
+            "signup_url": research.get("signup_url", ""),
+            "free_tier_info": research.get("free_tier", "—"),
+            "notes": research.get("tips", ""),
+            "api_type": api_type,
+            "status": "available",
+            "is_custom": False,
+            "is_discovered": True,
+            "models_available": research.get("models_available", ""),
+            "pricing": research.get("pricing", ""),
+            "known_issues": research.get("known_issues", ""),
+            "signup_steps": research.get("signup_steps", ""),
         }
 
-    logger.info("discover_providers(): delegando seleccion al broker con preferencia web_search")
 
-    # Obtener proveedores ya instalados con su SLD para excluirlos por URL
-    # Se usa el SLD (second-level domain) para detectar mismo proveedor
-    # aunque use diferentes TLDs (ej: cerebras.ai vs cerebras.net)
+# Instancia global del investigador
+_researcher = ProviderResearcher(app_language=_APP_LANGUAGE)
+
+
+def _safe_notify_session_model(model_str: str, callback) -> None:
+    """Notifica el modelo de sesión via callback, extrayendo provider/model_id."""
+    if not callback or not model_str:
+        return
+    if "/" in model_str:
+        provider, model_id = model_str.split("/", 1)
+    else:
+        provider, model_id = "", model_str
+    try:
+        callback(provider, model_id)
+    except Exception:
+        pass
+
+
+def _count_models(models_str: str) -> int:
+    """Cuenta modelos a partir de texto separado por comas."""
+    if not models_str:
+        return 0
+    parts = [m.strip() for m in models_str.split(",") if m.strip()]
+    return len(parts)
+
+
+def set_session_model(model_str: str) -> None:
+    """Establece el modelo de sesión (formato provider/model_id)."""
+    global _SESSION_MODEL_CACHE
+    _SESSION_MODEL_CACHE = model_str
+
+
+def restore_session_model(model_str: str) -> None:
+    """Restaura el modelo de sesión desde caché persistente."""
+    global _SESSION_MODEL_CACHE
+    _SESSION_MODEL_CACHE = model_str
+
+
+def get_session_model() -> Optional[str]:
+    """Retorna el modelo de sesión actual o None."""
+    return _SESSION_MODEL_CACHE
+
+
+
+def research_provider(catalog_name: str, force: bool = False,
+                     provider_info: dict = None,
+                     on_model_selected=None) -> Dict[str, Any]:
+    """Investiga un proveedor usando ProviderResearcher (A-01).
+
+    Envoltorio fino que extrae los datos del proveedor del catálogo
+    o del provider_info pasado y delega a _researcher.research().
+    """
+    if provider_info:
+        display_name = provider_info.get("display_name", catalog_name)
+        base_url = provider_info.get("base_url", "")
+        website = provider_info.get("website", "")
+        api_type = provider_info.get("api_type", "openai_compat")
+    else:
+        lookup = get_catalog_entry(catalog_name)
+        if not lookup:
+            return {"success": False, "provider_name": catalog_name,
+                    "error": f"Proveedor '{catalog_name}' no encontrado",
+                    "research": None, "provider_info": None,
+                    "model_used": None, "provider": None,
+                    "from_cache": False, "model_count": 0}
+        entry, api_type = lookup
+        display_name = entry.get("display_name", catalog_name)
+        base_url = entry.get("base_url", "")
+        website = entry.get("docs_url", "")
+
+    return _researcher.research(
+        name=catalog_name,
+        display_name=display_name,
+        base_url=base_url,
+        website=website,
+        api_type=api_type,
+        force=force,
+        on_model_selected=on_model_selected,
+    )
+
+
+def discover_providers(progress_callback=None, on_model_selected=None) -> Dict[str, Any]:
+    """Descubre proveedores de IA usando el broker y los investiga con ProviderResearcher.
+
+    C-01: Limpia la caché de candidatos al iniciar nueva búsqueda.
+    A-01: Usa _researcher.research() para cada candidato (mismo código que "Investigar con IA").
+    A-03: Reutiliza modelo de sesión.
+    A-04: Prompt en el idioma de la aplicación.
+    """
+    global _DISCOVERED_PROVIDERS, _DISCOVERED_HAS_DATA, _SESSION_MODEL_CACHE
+
+    # C-01: limpiar caché de candidatos al iniciar nueva búsqueda
+    _DISCOVERED_PROVIDERS = []
+    _DISCOVERED_HAS_DATA = False
+
+    # A-03: notificar modelo de sesión inmediato si existe
+    if _SESSION_MODEL_CACHE and on_model_selected:
+        _safe_notify_session_model(_SESSION_MODEL_CACHE, on_model_selected)
+
+    logger.info("discover_providers(): iniciando búsqueda")
+
+    # Obtener SLDs instalados para excluir duplicados
     try:
         from model_broker.providers import provider_manager
         installed_slds = set()
@@ -1535,7 +1735,9 @@ def discover_providers(progress_callback=None) -> Dict[str, Any]:
     except Exception:
         installed_slds = set()
 
-    prompt = """Busca en la web proveedores de IA que ofrezcan APIs de LLM (chat/completions) accesibles en 2025-2026.
+    # A-04: prompt en el idioma de la aplicación
+    lang_name = _researcher._lang_name
+    prompt = f"""Busca en la web proveedores de IA que ofrezcan APIs de LLM (chat/completions) accesibles en 2025-2026.
 
 Necesito que encuentres proveedores que NO sean los siguientes (ya los tengo):
 EXCLUIDOS: OpenAI, Anthropic, Google Gemini, DeepSeek, Mistral, Cohere, Cloudflare, SambaNova, HuggingFace, Groq, Together AI, OpenRouter, Fireworks AI, Perplexity, xAI (Grok), Cerebras, SiliconFlow, Novita AI, GitHub Models, AI21 Labs, DeepInfra, Moonshot AI (Kimi), Zhipu AI (GLM), OctoAI, Chutes AI.
@@ -1562,7 +1764,7 @@ TIER_FREE: ...
 REGLAS:
 1. Encuentra al menos 10-15 proveedores nuevos que no estén en la lista de excluidos.
 2. Los proveedores deben tener API accesible y documentación pública.
-3. Toda la información debe estar en español.
+3. Toda la información debe estar en {lang_name}.
 4. Prioriza proveedores con tier gratuito.
 5. Incluye URLs base reales y verificables.
 6. El TIPO_API debe ser openai_compat para la mayoría (es el estándar).
@@ -1573,32 +1775,39 @@ REGLAS:
         from model_broker.broker import ModelBroker
         broker = ModelBroker()
 
-        result = broker.call(
-            task_type="analysis",
-            messages=[
-                {"role": "system", "content": "Eres un asistente que busca información en la web sobre proveedores de APIs de IA. Respondes SIEMPRE en español. Sigues exactamente el formato solicitado."},
+        # A-03: reutilizar modelo de sesión
+        call_kwargs = {
+            "task_type": "analysis",
+            "messages": [
+                {"role": "system", "content": f"Eres un asistente que busca información en la web sobre proveedores de APIs de IA. Respondes SIEMPRE en {lang_name}. Sigues exactamente el formato solicitado."},
                 {"role": "user", "content": prompt},
             ],
-            preferred_capabilities=["web_search", "search", "browse", "grounding"],
-            max_tokens=10000,
-            temperature=0.3,
-            max_fallbacks=3,
-        )
+            "preferred_capabilities": ["web_search", "search", "browse", "grounding"],
+            "max_tokens": 10000,
+            "temperature": 0.3,
+            "max_fallbacks": 3,
+            "on_model_selected": on_model_selected,
+        }
+        if _SESSION_MODEL_CACHE:
+            call_kwargs["model_id"] = _SESSION_MODEL_CACHE
+
+        result = broker.call(**call_kwargs)
 
         if result.get("success") and result.get("content"):
             content = result["content"].strip()
             model_used = result.get("model_used", "")
+            provider_used = result.get("provider", "")
 
-            # Notificar modelo seleccionado via callback (SSE)
-            if progress_callback and model_used:
-                try:
-                    progress_callback(model_used)
-                except Exception:
-                    pass
+            # A-03: guardar modelo de sesión
+            if model_used:
+                if provider_used:
+                    _SESSION_MODEL_CACHE = provider_used + "/" + model_used
+                else:
+                    _SESSION_MODEL_CACHE = model_used
 
             providers = _parse_discover_text(content)
 
-            # Filtrar instalados por SLD (tarea 6)
+            # Filtrar instalados por SLD
             filtered_names = []
             kept = []
             for p in providers:
@@ -1624,35 +1833,45 @@ REGLAS:
                     kept.append(p)
             providers = kept
 
-            # Marcar modelo usado
-            for p in providers:
-                p["_model_used"] = model_used
-
-            # Investigacion profunda por cada proveedor (tarea 5)
+            # A-01: investigación de cada candidato con _researcher.research()
+            # R-09: notificar proveedor investigando y modelos al terminar
             researched_count = 0
             for p in providers:
-                research_data = _deep_research_provider(p, broker)
-                if research_data:
-                    p["research_data"] = research_data
+                display = p.get("display_name", p["name"])
+                if progress_callback:
+                    progress_callback("researching", {"provider": display})
+                res = _researcher.research(
+                    name=p["name"],
+                    display_name=display,
+                    base_url=p.get("base_url", ""),
+                    website=p.get("website", ""),
+                    api_type=p.get("api_type", "openai_compat"),
+                    broker=broker,
+                    on_model_selected=on_model_selected,
+                )
+                if res.get("success") and res.get("research"):
+                    p["research_data"] = res["research"]
+                    # A-02: usar provider_info en formato catálogo
+                    if res.get("provider_info"):
+                        p.update(res["provider_info"])
                     researched_count += 1
-                    # Enriquecer con datos de la investigacion
-                    if research_data.get("config_base_url"):
-                        p["base_url"] = research_data["config_base_url"]
-                    if research_data.get("signup_url"):
-                        p["signup_url"] = research_data["signup_url"]
-                    if research_data.get("free_tier"):
-                        p["free_tier_info"] = research_data["free_tier"]
+                    if progress_callback:
+                        progress_callback("researched", {
+                            "provider": display,
+                            "model_count": res.get("model_count", 0),
+                        })
 
-            logger.info(f"discover_providers(): {len(providers)} descubiertos, {researched_count} investigados, {len(filtered_names)} filtrados por URL")
+            logger.info(f"discover_providers(): {len(providers)} descubiertos, {researched_count} investigados, {len(filtered_names)} filtrados")
 
             _DISCOVERED_PROVIDERS = providers
             _DISCOVERED_HAS_DATA = True
+            save_discovered_providers()  # R-15: persistir al archivo
 
             return {
                 "success": True,
                 "providers": providers,
                 "from_cache": False,
-                "model_used": model_used,
+                "model_used": _SESSION_MODEL_CACHE or model_used,
                 "researched_count": researched_count,
                 "filtered_by_url": filtered_names,
             }
@@ -1664,83 +1883,6 @@ REGLAS:
     except Exception as e:
         logger.error(f"discover_providers(): error: {e}")
         return {"success": False, "providers": [], "error": str(e)}
-
-
-def _deep_research_provider(provider_info: dict, broker) -> Optional[dict]:
-    """Investiga un proveedor descubierto visitando su sitio web.
-
-    Usa el broker para hacer una llamada con web_search que extraiga
-    toda la informacion relevante del sitio del proveedor.
-    """
-    name = provider_info.get("display_name", provider_info.get("name", ""))
-    website = provider_info.get("website") or provider_info.get("base_url", "")
-
-    if not name:
-        return None
-
-    prompt = f"""Visita el sitio web de {name} ({website}) y extrae toda la informacion relevante para configurar este proveedor de IA en un sistema broker:
-
-1. SIGNUP_URL: URL exacta para obtener una API key (pagina de registro/pricing)
-2. SIGNUP_STEPS: Pasos necesarios para registrarse y obtener la API key
-3. CONFIG_ENV_KEY: Nombre de la variable de entorno o campo donde se pone la API key
-4. CONFIG_BASE_URL: URL base del endpoint API (la URL exacta para hacer peticiones /chat/completions)
-5. FREE_TIER: Detalles del tier gratuito (limite de peticiones, modelos incluidos, etc.) o "No tiene" si no existe
-6. MODELS_AVAILABLE: Lista de modelos principales disponibles (nombres exactos del API)
-7. PRICING: Precios por token o por peticion si los tiene
-8. TIPS: Consejos utiles para configurar este proveedor
-9. KNOWN_ISSUES: Problemas conocidos, limitaciones o restricciones
-
-Responde en español. Usa el formato CLAVE: valor, una por línea."""
-
-    try:
-        result = broker.call(
-            task_type="analysis",
-            messages=[
-                {"role": "system", "content": "Eres un asistente que investiga sitios web de proveedores de IA. Extraes informacion tecnica precisa. Respondes SIEMPRE en español."},
-                {"role": "user", "content": prompt},
-            ],
-            preferred_capabilities=["web_search", "search", "browse", "grounding"],
-            max_tokens=3000,
-            temperature=0.2,
-            max_fallbacks=3,
-        )
-
-        if result.get("success") and result.get("content"):
-            research = _parse_deep_research_text(result["content"].strip())
-            research["_model_used"] = result.get("model_used", "")
-            return research
-        else:
-            logger.warning(f"_deep_research_provider({name}): sin respuesta del modelo")
-            return None
-    except Exception as e:
-        logger.warning(f"_deep_research_provider({name}): error: {e}")
-        return None
-
-
-def _parse_deep_research_text(text: str) -> dict:
-    """Parsea el texto de investigacion profunda en un diccionario."""
-    data = {}
-    field_map = {
-        "signup_url": ("signup_url", "url registro", "url de registro"),
-        "signup_steps": ("signup_steps", "pasos registro", "pasos de registro"),
-        "config_env_key": ("config_env_key", "env key", "variable entorno"),
-        "config_base_url": ("config_base_url", "base url", "base_url"),
-        "free_tier": ("free_tier", "tier free", "tier gratuito"),
-        "models_available": ("models_available", "modelos disponibles", "modelos"),
-        "pricing": ("pricing", "precios"),
-        "tips": ("tips", "consejos"),
-        "known_issues": ("known_issues", "problemas conocidos", "problemas"),
-    }
-    for key, aliases in field_map.items():
-        for alias in (key, *aliases):
-            for line in text.split("\n"):
-                line_stripped = line.strip().rstrip(":").strip()
-                if line_stripped.lower() == alias.lower():
-                    value = line.split(":", 1)
-                    if len(value) > 1:
-                        data[key] = value[1].strip()
-                    break
-    return data
 
 
 def _parse_discover_text(text: str) -> List[dict]:
@@ -2036,22 +2178,81 @@ TIER_FREE: No tiene
     _check("no name/base_url returns []", _parse_discover_text("DISPLAY_NAME: Foo\nDESCRIPCION: Bar") == [])
 
     # ----------------------------------------------------------------
-    # 9. _parse_deep_research_text() (antes _parse_research_text de 1 param)
+    # 9. ProviderResearcher._parse() (unified parser, A-01)
     # ----------------------------------------------------------------
-    print("\n  --- 9. _parse_deep_research_text ---")
-    # Usa comparacion de linea completa contra alias.
-    pr_kv = _parse_deep_research_text("signup_url: https://example.com/signup")
+    print("\n  --- 9. ProviderResearcher._parse ---")
+    pr_kv = ProviderResearcher._parse(
+        "OBTENER_KEY: https://example.com/signup\n"
+        "PASOS: 1. Crear cuenta\n"
+        "ENV_KEY: EXAMPLE_API_KEY\n"
+        "BASE_URL: https://api.example.com/v1\n"
+        "TIER_FREE: 100 peticiones\n"
+        "MODELOS: modelo-a, modelo-b\n"
+        "PRECIOS: $0.001/req\n"
+        "TIPS: Usar proxy\n"
+        "PROBLEMAS: Geo-bloqueo"
+    )
     _check("returns dict", isinstance(pr_kv, dict))
-    _check("key:value format -> empty (comportamiento real)", len(pr_kv) == 0)
+    _check("parses OBTENER_KEY", pr_kv.get("signup_url") == "https://example.com/signup")
+    _check("parses ENV_KEY", pr_kv.get("config_env_key") == "EXAMPLE_API_KEY")
 
-    pr_empty = _parse_deep_research_text("")
-    _check("empty string -> empty dict", len(pr_empty) == 0)
-    _check("callable with 1 arg", callable(_parse_deep_research_text))
+    pr_empty = ProviderResearcher._parse("")
+    _check("empty string -> all empty values", all(v == "" for v in pr_empty.values()))
 
-    # _parse_research_text (2 params, usada por research_provider)
-    # Verificar que existe y no esta ensombrecida.
-    _check("_parse_research_text exists and callable", callable(_parse_research_text))
-    _check("_parse_research_text accepts 2 args (no TypeError)", True)
+    # ----------------------------------------------------------------
+    # 9b. ProviderResearcher._to_provider_format() (A-02)
+    # ----------------------------------------------------------------
+    print("\n  --- 9b. ProviderResearcher._to_provider_format ---")
+    research_sample = {
+        "config_env_key": "TEST_API_KEY",
+        "config_base_url": "https://api.test.com/v1",
+        "free_tier": "100 peticiones/mes",
+        "signup_url": "https://test.com/signup",
+    }
+    fmt = ProviderResearcher._to_provider_format("test", "Test Provider", research_sample)
+    _check("has name", fmt["name"] == "test")
+    _check("has display_name", fmt["display_name"] == "Test Provider")
+    _check("has env_key", fmt["env_key"] == "TEST_API_KEY")
+    _check("has base_url from research", fmt["base_url"] == "https://api.test.com/v1")
+    _check("has free_tier_info", fmt["free_tier_info"] == "100 peticiones/mes")
+    _check("has signup_url", fmt["signup_url"] == "https://test.com/signup")
+    _check("prefix derived from env_key", fmt["prefix"] == "TES")
+    _check("status available", fmt["status"] == "available")
+
+    # A-02: evidencia — las claves del resultado coinciden con la estructura del catálogo
+    catalog_keys = {"name", "display_name", "base_url", "env_key", "prefix",
+                    "confidence", "docs_url", "signup_url", "free_tier_info",
+                    "notes", "api_type", "status", "is_custom", "is_discovered",
+                    "models_available", "pricing", "known_issues", "signup_steps"}
+    _check("A-02: todas las claves del catálogo estan presentes",
+           catalog_keys.issubset(set(fmt.keys())))
+
+    # R-20/A-01: evidencia — ambos caminos usan la misma instancia ProviderResearcher
+    _check("R-20/A-01: _researcher es instancia de ProviderResearcher",
+           isinstance(_researcher, ProviderResearcher))
+    _check("R-20/A-01: _researcher tiene metodo research",
+           hasattr(_researcher, 'research') and callable(_researcher.research))
+
+    # ----------------------------------------------------------------
+    # 9c. _count_models() (A-03 helper)
+    # ----------------------------------------------------------------
+    print("\n  --- 9c. _count_models ---")
+    _check("3 models", _count_models("a, b, c") == 3)
+    _check("empty string", _count_models("") == 0)
+    _check("single model", _count_models("gpt-4o") == 1)
+
+    # ----------------------------------------------------------------
+    # 9d. _APP_LANGUAGE and _SESSION_MODEL_CACHE (A-03/A-04)
+    # ----------------------------------------------------------------
+    print("\n  --- 9d. A-03/A-04 module variables ---")
+    _check("_APP_LANGUAGE is 'es'", _APP_LANGUAGE == "es")
+    _check("get_session_model() is None initially", get_session_model() is None)
+    set_session_model("google/gemini-2.5-flash")
+    _check("set_session_model works", get_session_model() == "google/gemini-2.5-flash")
+    _check("get_session_model returns it", get_session_model() == "google/gemini-2.5-flash")
+    restore_session_model("openai/gpt-4o")
+    _check("restore_session_model works", get_session_model() == "openai/gpt-4o")
+    set_session_model(None)  # reset
 
     # ----------------------------------------------------------------
     # 10. _is_chat_model()

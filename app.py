@@ -996,13 +996,18 @@ async def api_notifications(n: int = Query(50, ge=1, le=300)):
 
 @app.get("/api/notifications/stream")
 async def api_notifications_stream(request: Request):
-    """SSE endpoint — emite eventos en tiempo real al navegador."""
+    """SSE endpoint — emite eventos en tiempo real al navegador.
+
+    Usa run_in_executor para leer la cola sin bloquear el event loop.
+    """
+    loop = asyncio.get_event_loop()
+
     async def event_generator():
         while True:
             if await request.is_disconnected():
                 break
             try:
-                evt = _sse_queue.get(timeout=30)
+                evt = await loop.run_in_executor(None, _sse_queue.get, 0.5)
                 payload = f"data: {json.dumps(evt, ensure_ascii=False)}\n\n"
                 yield payload
             except queue.Empty:
@@ -1053,6 +1058,22 @@ async def api_installer_providers():
     """Retorna estado de todos los proveedores registrados (estaticos + dinamicos)."""
     from model_broker.provider_installer import ProviderInstaller
     return ProviderInstaller.get_all_provider_status()
+
+
+@app.get("/api/installer/discovered/load")
+async def api_installer_discovered_load():
+    """Carga proveedores descubiertos persistidos en archivo."""
+    from model_broker.provider_installer import (
+        load_discovered_providers, _DISCOVERED_PROVIDERS,
+        _DISCOVERED_HAS_DATA, restore_session_model,
+    )
+    data = load_discovered_providers()
+    if data["discovered"]:
+        _DISCOVERED_PROVIDERS.extend(data["discovered"])
+        _DISCOVERED_HAS_DATA = True
+    if data["session_model"]:
+        restore_session_model(data["session_model"])
+    return data
 
 
 @app.post("/api/installer/validate")
@@ -1138,11 +1159,29 @@ async def api_installer_research(body: dict):
     if not catalog_name:
         return JSONResponse(status_code=400, content={"error": "catalog_name es requerido"})
 
+    def _on_model(provider: str, model_id: str):
+        """Callback: notifica via SSE el modelo seleccionado inmediatamente."""
+        try:
+            _sse_queue.put_nowait({
+                "type": "research:model_selected",
+                "message": f"Modelo seleccionado: {provider}/{model_id}",
+                "data": {"provider": provider, "model_id": model_id},
+            })
+        except Exception:
+            pass
+
+    # A-03: notificar inmediatamente el modelo de sesión si existe
+    from model_broker.provider_installer import get_session_model, _safe_notify_session_model
+    session_model = get_session_model()
+    if session_model:
+        _safe_notify_session_model(session_model, _on_model)
+
     try:
         import functools
         loop = asyncio.get_event_loop()
         with concurrent.futures.ThreadPoolExecutor() as pool:
-            fn = functools.partial(research_provider, catalog_name, force, provider_info)
+            fn = functools.partial(research_provider, catalog_name, force, provider_info,
+                                   on_model_selected=_on_model)
             result = await loop.run_in_executor(pool, fn)
         return result
     except Exception as e:
@@ -1156,13 +1195,30 @@ async def api_installer_discover():
     import concurrent.futures
     from model_broker.provider_installer import discover_providers
 
-    def _on_model(model_used: str):
-        """Callback: notifica via SSE el modelo seleccionado."""
+    def _on_model(provider: str, model_id: str):
+        """Callback: notifica via SSE el modelo seleccionado inmediatamente."""
         try:
             _sse_queue.put_nowait({
-                "type": "discover:model",
-                "message": f"Modelo seleccionado: {model_used}",
-                "data": {"model_used": model_used},
+                "type": "discover:model_selected",
+                "message": f"Modelo seleccionado: {provider}/{model_id}",
+                "data": {"provider": provider, "model_id": model_id},
+            })
+        except Exception:
+            pass
+
+    # A-03: notificar inmediatamente el modelo de sesión si existe (antes del hilo de fondo)
+    from model_broker.provider_installer import get_session_model, _safe_notify_session_model
+    session_model = get_session_model()
+    if session_model:
+        _safe_notify_session_model(session_model, _on_model)
+
+    # R-09: callback de progreso para notificar investigaciones individuales
+    def _on_progress(event: str, data: dict):
+        try:
+            _sse_queue.put_nowait({
+                "type": "discover:" + event,
+                "message": data.get("provider", ""),
+                "data": data,
             })
         except Exception:
             pass
@@ -1171,7 +1227,10 @@ async def api_installer_discover():
         loop = asyncio.get_event_loop()
         with concurrent.futures.ThreadPoolExecutor() as pool:
             result = await loop.run_in_executor(
-                pool, lambda: discover_providers(progress_callback=_on_model)
+                pool, lambda: discover_providers(
+                    on_model_selected=_on_model,
+                    progress_callback=_on_progress,
+                )
             )
         return result
     except Exception as e:
@@ -1571,8 +1630,8 @@ tr.model-row.selected-row{background:rgba(232,168,56,.1)!important;outline:1px s
 .inst-reg-source.dynamic{background:rgba(188,140,255,.12);color:var(--purple);border:1px solid rgba(188,140,255,.25)}
 .inst-reg-models{font-size:.78rem;color:var(--muted);margin-left:auto;white-space:nowrap}
 .inst-reg-conf{font-size:.72rem;color:var(--muted);min-width:40px;text-align:right}
-.inst-reg-uninstall{opacity:0;transition:opacity .15s}
-.inst-reg-item:hover .inst-reg-uninstall{opacity:1}
+.inst-reg-uninstall{font-size:.75rem;color:var(--muted);background:none;border:none;cursor:pointer;padding:2px 6px;border-radius:4px;transition:color .15s,background .15s;line-height:1}
+.inst-reg-uninstall:hover{color:var(--red);background:rgba(248,81,73,.1)}
 
 /* Provider select option styling */
 .inst-select option[disabled]{color:var(--muted)}
@@ -1763,13 +1822,13 @@ tr.model-row.selected-row{background:rgba(232,168,56,.1)!important;outline:1px s
         <!-- Selector de proveedor + Buscar Proveedores -->
         <div class="inst-section">
           <div style="display:flex;align-items:center;justify-content:space-between;gap:8px">
-            <h3 class="inst-heading" style="margin:0">Proveedor</h3>
+            <h3 class="inst-heading">Proveedor</h3>
             <div style="display:flex;align-items:center;gap:8px">
-              <button class="btn btn-sm" id="btnDiscover" onclick="discoverProviders()">&#x1F50D; Buscar Proveedores</button>
+              <button class="btn btn-sm" id="btnDiscover" onclick="discoverProviders()" title="Busca nuevos proveedores de IA en la web y los investiga automaticamente">&#x1F50D; Buscar Proveedores</button>
               <span id="discoverInfo" style="font-size:.75rem;color:var(--muted)"></span>
             </div>
           </div>
-          <select id="instProviderSelect" class="inst-select" onchange="onProviderSelect()">
+          <select id="instProviderSelect" class="inst-select" onchange="onProviderSelect()" title="Selecciona un proveedor instalado o disponible para ver sus detalles">
             <option value="">— Selecciona un proveedor —</option>
           </select>
         </div>
@@ -1779,35 +1838,31 @@ tr.model-row.selected-row{background:rgba(232,168,56,.1)!important;outline:1px s
           <div class="inst-form">
             <div class="inst-field">
               <label>Nombre</label>
-              <input type="text" id="instName" class="inst-input" readonly>
+              <input type="text" id="instName" class="inst-input" readonly title="Nombre interno del proveedor, asignado automaticamente">
             </div>
             <div class="inst-field">
               <label>Base URL</label>
               <div class="inst-input-row">
-                <input type="text" id="instBaseUrl" class="inst-input mono" style="flex:1">
-                <a id="instDocsLink" href="#" target="_blank" class="btn btn-sm" style="margin-left:6px" title="Documentacion">Docs &#x2197;</a>
+                <input type="text" id="instBaseUrl" class="inst-input mono" style="flex:1;cursor:pointer" title="Dirección web del proveedor. Clic para abrir en el navegador">
+                <a id="instDocsLink" href="#" class="btn btn-sm" style="margin-left:6px" title="Documentacion">Docs &#x2197;</a>
               </div>
-            </div>
-            <div class="inst-field" id="instBaseUrlCustom" style="display:none">
-              <label>Base URL <span style="color:var(--orange)">*</span></label>
-              <input type="text" id="instBaseUrlCustomInput" class="inst-input mono" placeholder="https://api.ejemplo.com/v1">
             </div>
             <div class="inst-row2">
               <div class="inst-field">
                 <label>Prefijo (3 letras)</label>
-                <input type="text" id="instPrefix" class="inst-input" style="width:80px;text-transform:uppercase" maxlength="3">
+                <input type="text" id="instPrefix" class="inst-input" style="width:80px;text-transform:uppercase" maxlength="3" title="Prefijo de 3 letras que identifica al proveedor en el sistema">
               </div>
               <div class="inst-field">
                 <label>Confianza (0-100)</label>
-                <input type="number" id="instConfidence" class="inst-input" style="width:80px" min="0" max="100">
+                <input type="number" id="instConfidence" class="inst-input" style="width:80px" min="0" max="100" title="Nivel de confianza del proveedor, de 0 (bajo) a 100 (alto)">
               </div>
             </div>
 
             <div class="inst-field">
               <label>API Key <span style="color:var(--orange)">*</span></label>
               <div class="inst-input-row">
-                <input type="password" id="instApiKey" class="inst-input mono" style="flex:1" placeholder="Pega tu API key aqui...">
-                <button class="btn btn-sm" onclick="toggleKeyVisibility()" id="btnToggleKey" style="margin-left:6px">&#x1F441;</button>
+                <input type="password" id="instApiKey" class="inst-input mono" style="flex:1" placeholder="Pega tu API key aqui..." title="Pega aquí la clave de acceso que obtuviste del proveedor">
+                <button class="btn btn-sm" onclick="toggleKeyVisibility()" id="btnToggleKey" style="margin-left:6px" title="Muestra u oculta la API Key introducida">&#x1F441;</button>
               </div>
               <div class="inst-hint" id="instSignupHint"></div>
             </div>
@@ -1817,7 +1872,7 @@ tr.model-row.selected-row{background:rgba(232,168,56,.1)!important;outline:1px s
                 <span class="inst-info-label">Tier gratuito:</span>
                 <span class="inst-info-value" id="instFreeTier">—</span>
               </div>
-              <a id="instSignupLink" href="#" target="_blank" class="btn btn-sm" style="display:none">Obtener API Key &#x2197;</a>
+              <a id="instSignupLink" href="#" target="_blank" class="btn btn-sm" style="display:none" title="Abre la pagina del proveedor para obtener una API Key">Obtener API Key &#x2197;</a>
             </div>
           </div>
 
@@ -1829,14 +1884,11 @@ tr.model-row.selected-row{background:rgba(232,168,56,.1)!important;outline:1px s
           <!-- Botones de accion -->
           <div class="inst-actions">
             <button class="btn" id="btnResearch" onclick="researchProvider()" title="Usa los modelos de MB para investigar la documentacion de este proveedor">&#x1F9E0; Investigar con IA</button>
-            <button class="btn" id="btnValidateKey" onclick="validateProviderKey()" disabled>&#x1F50D; Validar Key</button>
-            <button class="btn btn-accent" id="btnInstallProvider" onclick="installProvider()" disabled>&#x26A1; Instalar Proveedor</button>
+            <button class="btn" id="btnValidateKey" onclick="validateProviderKey()" disabled title="Verifica que la API Key introducida es valida con el proveedor">&#x1F50D; Validar Key</button>
+            <button class="btn btn-accent" id="btnInstallProvider" onclick="installProvider()" disabled title="Registra este proveedor en el sistema con la configuracion indicada">&#x26A1; Instalar Proveedor</button>
           </div>
 
-          <!-- Panel de resultado de research IA (plain, no heading) -->
-          <div id="instResearchSection" style="display:none">
-            <div class="inst-research" id="instResearch"></div>
-          </div>
+
         </div>
 
         <!-- Log de instalacion -->
@@ -1874,19 +1926,19 @@ tr.model-row.selected-row{background:rgba(232,168,56,.1)!important;outline:1px s
         <div class="inst-section inst-type-section">
           <h3 class="inst-heading">Tipo de API</h3>
           <div class="inst-type-grid" id="instTypeGrid">
-            <div class="inst-type-card active" data-type="openai_compat" onclick="selectType('openai_compat')">
+            <div class="inst-type-card active" data-type="openai_compat" onclick="selectType('openai_compat')" title="Proveedores compatibles con la API de OpenAI">
               <div class="itc-label">OpenAI-Compatible</div>
               <div class="itc-count" id="typeCount_openai_compat">—</div>
             </div>
-            <div class="inst-type-card" data-type="anthropic" onclick="selectType('anthropic')">
+            <div class="inst-type-card" data-type="anthropic" onclick="selectType('anthropic')" title="Proveedores que usan la API de Anthropic">
               <div class="itc-label">Anthropic</div>
               <div class="itc-count" id="typeCount_anthropic">—</div>
             </div>
-            <div class="inst-type-card" data-type="gemini" onclick="selectType('gemini')">
+            <div class="inst-type-card" data-type="gemini" onclick="selectType('gemini')" title="Proveedores que usan la API de Google Gemini">
               <div class="itc-label">Google Gemini</div>
               <div class="itc-count" id="typeCount_gemini">—</div>
             </div>
-            <div class="inst-type-card" data-type="ollama" onclick="selectType('ollama')">
+            <div class="inst-type-card" data-type="ollama" onclick="selectType('ollama')" title="Proveedores locales que usan Ollama">
               <div class="itc-label">Ollama (Local)</div>
               <div class="itc-count" id="typeCount_ollama">—</div>
             </div>
@@ -1958,6 +2010,14 @@ function switchTab(name) {
 //  CARGA INICIAL
 // ===========================================================================
 async function init() {
+  // R-15: cargar descubrimientos persistidos antes de llenar combobox
+  try {
+    const r = await fetch('/api/installer/discovered/load');
+    const d = await r.json();
+    if (d.discovered && d.discovered.length > 0) {
+      _discoveredProviders = d.discovered;
+    }
+  } catch (e) {}
   await Promise.all([loadStatus(), loadModels(), loadProviders(), loadCatalog(), loadRegisteredProviders()]);
   setupFilters();
   setupSortHeaders();
@@ -2578,6 +2638,17 @@ function connectSSE() {
         addLogEntry(msg, 'info');
       } else if (t === 'notification') {
         addLogEntry(msg, 'info');
+      } else if (t === 'discover:model_selected' || t === 'research:model_selected') {
+        // A-03: mostrar formato completo, nunca "/model_id" sin proveedor
+        const mLabel = (d.provider && d.model_id) ? (d.provider + '/' + d.model_id) : (d.model_id || d.provider || 'desconocido');
+        _addStatusMsg(mLabel + ' seleccionado', 'ok');
+      } else if (t === 'discover:researching') {
+        // R-09: notificar proveedor que se está investigando
+        _addStatusMsg('Investigando ' + (d.provider || msg) + '...', 'dim');
+      } else if (t === 'discover:researched') {
+        // R-09: notificar cantidad de modelos al terminar investigación
+        const mc = d.model_count || 0;
+        _addStatusMsg((d.provider || msg) + ': ' + mc + ' modelo' + (mc !== 1 ? 's' : '') + ' disponible' + (mc !== 1 ? 's' : ''), 'ok');
       } else if (t === 'discover:model') {
         _addStatusMsg(msg, 'ok');
       } else {
@@ -2700,9 +2771,9 @@ function selectType(typeKey) {
     installed.forEach(p => {
       const opt = document.createElement('option');
       opt.value = p.name;
-      opt.textContent = p.display_name + (p.status === 'dynamic' ? ' (dinamico)' : ' (estatico)');
+      opt.textContent = p.display_name;
       opt.className = 'status-' + p.status;
-      sel.appendChild(opt);
+      grp.appendChild(opt);
     });
     sel.appendChild(grp);
   }
@@ -2714,7 +2785,7 @@ function selectType(typeKey) {
       opt.value = p.name;
       opt.textContent = p.display_name;
       opt.className = 'status-available';
-      sel.appendChild(opt);
+      grp.appendChild(opt);
     });
     sel.appendChild(grp);
   }
@@ -2737,7 +2808,6 @@ function selectType(typeKey) {
     _addDiscoveredToCombobox(_discoveredProviders);
   }
   document.getElementById('instLogSection').style.display = 'none';
-  document.getElementById('instResearchSection').style.display = 'none';
 }
 
 async function onProviderSelect() {
@@ -2775,8 +2845,16 @@ async function onProviderSelect() {
   document.getElementById('instPrefix').value = prov.prefix || '';
   document.getElementById('instConfidence').value = prov.confidence || 70;
   document.getElementById('instFreeTier').textContent = prov.free_tier_info || '—';
-  document.getElementById('instDocsLink').href = prov.docs_url || '#';
-  document.getElementById('instDocsLink').style.display = prov.docs_url ? '' : 'none';
+  // B-02/R-25: boton Docs siempre visible, abre modal con resumen
+  const docsBtn = document.getElementById('instDocsLink');
+  _selectedProvider._docsHtml = _buildCatalogSummary(prov);
+  docsBtn.style.display = '';
+  docsBtn.href = '#';
+  docsBtn.title = 'Ver resumen del proveedor';
+  docsBtn.onclick = function(e) {
+    e.preventDefault();
+    _showDocsModal(prov.display_name || prov.name, _selectedProvider._docsHtml);
+  };
 
   // Signup link
   const signupLink = document.getElementById('instSignupLink');
@@ -2792,20 +2870,28 @@ async function onProviderSelect() {
     ? 'Este proveedor ya esta registrado.'
     : (prov.signup_url ? 'Registrate en el sitio del proveedor para obtener tu API key.' : '');
 
-  // Show/hide custom base URL
-  document.getElementById('instBaseUrlCustom').style.display = isCustom ? '' : 'none';
-
   // API key field
   const keyInput = document.getElementById('instApiKey');
   keyInput.value = '';
   keyInput.readOnly = false;
-  keyInput.placeholder = isInstalled
-    ? 'Deja vacio para mantener la key actual...'
-    : 'Pega tu API key aqui...';
+  // B-03: tooltip con variable de entorno del catálogo
+  keyInput.title = prov.env_key ? ('Variable de entorno: ' + prov.env_key) : '';
+  keyInput.placeholder = prov.env_key
+    ? 'Pega tu ' + prov.env_key + ' aqui...'
+    : (isInstalled
+      ? 'Deja vacio para mantener la key actual...'
+      : 'Pega tu API key aqui...');
 
   _validationResult = null;
   document.getElementById('instLogSection').style.display = 'none';
-  document.getElementById('instResearchSection').style.display = 'none';
+  // R-10: clic en Base URL abre la web del proveedor
+  const baseUrlInput = document.getElementById('instBaseUrl');
+  const url = baseUrlInput.value.trim();
+  if (url && url.startsWith('http')) {
+    baseUrlInput.onclick = function() { window.open(url, '_blank'); };
+  } else {
+    baseUrlInput.onclick = null;
+  }
 
   _updateButtons(isInstalled, isCustom, prov.free_tier_info);
 }
@@ -2816,17 +2902,17 @@ function _updateButtons(isInstalled, isCustom, freeTierInfo) {
   const needsKey = !freeTierInfo || freeTierInfo === 'No tiene' || freeTierInfo === '\u2014';
 
   const btnValidate = document.getElementById('btnValidateKey');
-  btnValidate.style.display = isCustom ? 'none' : '';
+  btnValidate.style.display = isInstalled ? 'none' : '';
   btnValidate.disabled = !hasKey || isInstalled || !_researchDone;
 
   const btnInstall = document.getElementById('btnInstallProvider');
   if (isInstalled) {
     btnInstall.disabled = true;
     btnInstall.textContent = 'Ya Instalado';
-  } else if (!needsKey && _researchDone) {
+  } else if (hasKey && _validationResult?.valid) {
     btnInstall.disabled = false;
     btnInstall.textContent = '\u26A1 Instalar Proveedor';
-  } else if (hasKey && _validationResult?.valid) {
+  } else if (!needsKey && _researchDone && _validationResult?.valid) {
     btnInstall.disabled = false;
     btnInstall.textContent = '\u26A1 Instalar Proveedor';
   } else {
@@ -2879,7 +2965,7 @@ async function validateProviderKey() {
       body.custom_config = {
         name: document.getElementById('instName').value,
         display_name: document.getElementById('instName').value,
-        base_url: document.getElementById('instBaseUrlCustomInput').value,
+        base_url: document.getElementById('instBaseUrl').value,
         prefix: document.getElementById('instPrefix').value.toUpperCase(),
         confidence: parseInt(document.getElementById('instConfidence').value) || 65,
         api_type: _selectedType === 'anthropic' ? 'anthropic' :
@@ -2899,9 +2985,7 @@ async function validateProviderKey() {
 
     if (data.valid) {
       logEl.innerHTML =
-        '<div class="log-ok">Key valida — ' + data.models_count + ' modelos encontrados</div>' +
-        '<div class="log-dim">Modelos: ' + (data.models || []).slice(0, 8).join(', ') +
-        (data.models_count > 8 ? '...' : '') + '</div>';
+        '<div class="log-ok">Clave validada correctamente</div>';
       if (_selectedProvider) {
         const isInstalled = _selectedProvider.status === 'installed' || _selectedProvider.status === 'dynamic';
         const isCustom = _selectedProvider.is_custom;
@@ -2956,9 +3040,7 @@ async function installProvider() {
     let body = { catalog_name: name, api_key: apiKey };
 
     if (isCustom || isDiscovered) {
-      const baseUrl = isDiscovered
-        ? document.getElementById('instBaseUrl').value
-        : document.getElementById('instBaseUrlCustomInput').value;
+      const baseUrl = document.getElementById('instBaseUrl').value;
       body.custom_config = {
         name: document.getElementById('instName').value,
         display_name: document.getElementById('instName').value,
@@ -3056,9 +3138,7 @@ async function loadRegisteredProviders() {
         '<span class="inst-reg-source ' + srcClass + '">' + srcLabel + '</span>' +
         '<div class="inst-reg-models">' + (p.available ? p.model_count + ' modelos' : 'no disp.') + '</div>' +
         '<div class="inst-reg-conf">C:' + p.confidence + '</div>' +
-        (p.source === 'dynamic'
-          ? '<button class="btn btn-sm btn-danger inst-reg-uninstall" onclick="uninstallProvider(\'' + esc(p.name) + '\')" title="Desinstalar">\u2715</button>'
-          : '') +
+        '<button class="inst-reg-uninstall" onclick="uninstallProvider(\'' + esc(p.name) + '\')" title="Desinstalar este proveedor del sistema">\u2715</button>' +
         '</div>';
     }).join('');
   } catch (e) {
@@ -3105,19 +3185,37 @@ function _renderResearchRows(r) {
   return html;
 }
 
+// B-02/R-25: resumen estructurado para proveedores del catálogo (no investigados)
+function _buildCatalogSummary(prov) {
+  const linkRow = (label, url) => {
+    if (!url) return '';
+    return '<div class="rs-row"><div class="rs-label">' + label + '</div><div class="rs-value"><a href="' + esc(url) + '" target="_blank">' + esc(url) + '</a></div></div>';
+  };
+  const row = (label, value) => {
+    if (!value) return '';
+    return '<div class="rs-row"><div class="rs-label">' + label + '</div><div class="rs-value">' + esc(value) + '</div></div>';
+  };
+  let html = '';
+  if (prov.base_url) html += row('URL Base', prov.base_url);
+  if (prov.env_key) html += row('Variable de entorno', prov.env_key);
+  if (prov.free_tier_info && prov.free_tier_info !== '\u2014') html += row('Tier gratuito', prov.free_tier_info);
+  if (prov.docs_url) html += linkRow('Documentacion oficial', prov.docs_url);
+  if (prov.signup_url) html += linkRow('Obtener API Key', prov.signup_url);
+  if (prov.notes) html += row('Notas', prov.notes);
+  if (!html) html = row('Estado', 'Proveedor del catalogo sin datos adicionales.');
+  return html;
+}
+
 async function researchProvider(force) {
   const name = _selectedProvider?.name;
   if (!name) return;
 
   const btn = document.getElementById('btnResearch');
-  const panel = document.getElementById('instResearchSection');
-  const content = document.getElementById('instResearch');
 
   btn.disabled = true;
   btn.innerHTML = '<span class="spinner"></span> Investigando...';
 
   _addStatusMsg('Investigando ' + (_selectedProvider.display_name || name) + '...', 'info');
-  _addStatusMsg('Seleccionando modelo con capacidad de busqueda web...', 'dim');
 
   try {
     let bodyData = { catalog_name: name, force: !!force };
@@ -3137,29 +3235,52 @@ async function researchProvider(force) {
 
     if (data.success && data.research) {
       const r = data.research;
+      const pi = data.provider_info;
 
-      _addStatusMsg('Modelo usado: ' + (data.model_used || 'desconocido') + (data.from_cache ? ' (cache)' : ''), 'ok');
-      _addStatusMsg('Investigacion completada', 'ok');
-
-      // Si hay URL de signup actualizada, actualizar el link y hint
-      if (r.signup_url) {
-        const signupLink = document.getElementById('instSignupLink');
-        signupLink.href = r.signup_url;
-        signupLink.style.display = '';
-        signupLink.textContent = 'Obtener API Key \u2197';
-        document.getElementById('instSignupHint').textContent = 'Investigado por IA. Ver pasos abajo.';
+      // A-03: no listar modelos, solo conteo
+      if (data.model_count > 0) {
+        _addStatusMsg(data.model_count + ' modelos disponibles', 'ok');
       }
-      // Si hay base_url confirmada, actualizar
-      if (r.config_base_url && !document.getElementById('instBaseUrl').value) {
-        document.getElementById('instBaseUrl').value = r.config_base_url;
+      _addStatusMsg('Investigacion completada' + (data.from_cache ? ' (cache)' : ''), 'ok');
+
+      // B-01: datos estructurados al formulario
+      if (pi) {
+        if (pi.env_key) {
+          const keyInput = document.getElementById('instApiKey');
+          keyInput.title = 'Variable de entorno: ' + pi.env_key;
+          keyInput.placeholder = 'Pega tu ' + pi.env_key + ' aqui...';
+        }
+        if (pi.free_tier_info) {
+          document.getElementById('instFreeTier').textContent = pi.free_tier_info;
+        }
+        if (pi.signup_url) {
+          const signupLink = document.getElementById('instSignupLink');
+          signupLink.href = pi.signup_url;
+          signupLink.style.display = '';
+          signupLink.textContent = 'Obtener API Key \u2197';
+          document.getElementById('instSignupHint').textContent = 'Investigado por IA. Ver pasos abajo.';
+        }
+        if (pi.base_url) {
+          document.getElementById('instBaseUrl').value = pi.base_url;
+        }
+        if (pi.prefix) {
+          document.getElementById('instPrefix').value = pi.prefix;
+        }
+        // R-10/B-02: botón docs abre resumen de investigación para cualquier proveedor
+        _selectedProvider._docsHtml = _renderResearchRows(r);
+        const docsBtn = document.getElementById('instDocsLink');
+        if (docsBtn) {
+          docsBtn.style.display = '';
+          docsBtn.href = '#';
+          docsBtn.title = 'Ver resumen de la investigacion';
+          docsBtn.onclick = function(e) {
+            e.preventDefault();
+            _showDocsModal(_selectedProvider.display_name, _selectedProvider._docsHtml);
+          };
+        }
       }
 
-      // Render research panel — clean, no heading, no re-investigate button
-      let html = '';
-      if (data.from_cache) html += '<div class="rs-cache">Resultado en cache (hace menos de 2h).</div>';
-      html += _renderResearchRows(r);
-      panel.style.display = '';
-      content.innerHTML = html;
+      if (data.from_cache) _addStatusMsg('Resultado en cache (hace menos de 2h).', 'info');
 
       // Mark research as done and update buttons
       _researchDone = true;
@@ -3199,6 +3320,30 @@ function _addStatusMsg(text, type) {
 }
 
 // ===========================================================================
+//  B-02: Modal de documentación para candidatos investigados
+// ===========================================================================
+
+function _showDocsModal(providerName, htmlContent) {
+  let modal = document.getElementById('docsModal');
+  if (!modal) {
+    modal = document.createElement('div');
+    modal.id = 'docsModal';
+    modal.style.cssText = 'position:fixed;inset:0;z-index:9999;display:none;align-items:center;justify-content:center;background:rgba(0,0,0,0.6)';
+    modal.innerHTML = '<div style="background:var(--bg-card, #1e1e2e);border:1px solid var(--border);border-radius:12px;max-width:640px;width:90%;max-height:80vh;overflow-y:auto;padding:24px;position:relative">' +
+      '<button id="docsModalClose" style="position:absolute;top:12px;right:16px;background:none;border:none;color:var(--muted);font-size:1.4rem;cursor:pointer">&times;</button>' +
+      '<h3 id="docsModalTitle" style="margin:0 0 16px 0;font-size:1.1rem;color:var(--fg)"></h3>' +
+      '<div id="docsModalBody" class="inst-research"></div>' +
+      '</div>';
+    document.body.appendChild(modal);
+    document.getElementById('docsModalClose').onclick = function() { modal.style.display = 'none'; };
+    modal.addEventListener('click', function(e) { if (e.target === modal) modal.style.display = 'none'; });
+  }
+  document.getElementById('docsModalTitle').textContent = 'Resumen de investigacion: ' + providerName;
+  document.getElementById('docsModalBody').innerHTML = htmlContent;
+  modal.style.display = 'flex';
+}
+
+// ===========================================================================
 //  FLUSH CACHE AL CERRAR PESTANA
 // ===========================================================================
 window.addEventListener('beforeunload', function(e) {
@@ -3225,23 +3370,28 @@ let _discoverCache = null;
 let _discoveredProviders = [];
 
 function _addDiscoveredToCombobox(providers) {
+  // C-01: añadir candidatos al grupo "Disponibles para instalar" (2 grupos, no 3)
   const sel = document.getElementById('instProviderSelect');
-  // Remove existing discovered optgroup if any
-  const existing = sel.querySelector('optgroup[data-discovered]');
-  if (existing) existing.remove();
+  // Remove previously added discovered options
+  sel.querySelectorAll('option[data-disc]').forEach(o => o.remove());
 
   if (!providers || providers.length === 0) return;
 
-  const grp = document.createElement('optgroup');
-  grp.label = 'Descubiertos por MB';
-  grp.setAttribute('data-discovered', 'true');
+  // Find or create the "Disponibles para instalar" optgroup
+  let grp = sel.querySelector('optgroup[label="Disponibles para instalar"]');
+  if (!grp) {
+    grp = document.createElement('optgroup');
+    grp.label = 'Disponibles para instalar';
+    sel.appendChild(grp);
+  }
   providers.forEach(p => {
     const opt = document.createElement('option');
     opt.value = '__disc__' + p.name;
     opt.textContent = p.display_name || p.name;
-    sel.appendChild(opt);
+    opt.className = 'status-available';
+    opt.setAttribute('data-disc', 'true');
+    grp.appendChild(opt);
   });
-  sel.appendChild(grp);
 }
 
 async function discoverProviders() {
@@ -3249,7 +3399,11 @@ async function discoverProviders() {
 
   _clearStatusPanel();
   _addStatusMsg('Iniciando busqueda de proveedores en la web...', 'info');
-  _addStatusMsg('Seleccionando modelo con capacidad de busqueda web...', 'dim');
+
+  // C-01: limpiar candidatos existentes antes de nueva búsqueda
+  _discoveredProviders = [];
+  _discoverCache = null;
+  document.querySelectorAll('option[data-disc]').forEach(o => o.remove());
 
   btn.disabled = true;
   btn.innerHTML = '<span class="spinner"></span> Buscando...';
@@ -3264,32 +3418,20 @@ async function discoverProviders() {
       _addDiscoveredToCombobox(_discoveredProviders);
 
       const provCount = _discoveredProviders.length;
-      const tag = data.model_used ? ' (via ' + data.model_used + ')' : '';
-
       if (provCount > 0) {
-        _discoveredProviders = discovered;
-        _addDiscoveredToCombobox(discovered);
-        info.textContent = (data.from_cache ? 'Cache' : provCount + ' encontrados') + tag;
-        info.style.color = 'var(--green)';
+        _addStatusMsg(provCount + ' proveedores encontrados' + (data.researched_count != null ? ', ' + data.researched_count + ' investigados' : ''), 'ok');
       } else {
-        info.textContent = 'Sin candidatos nuevos' + tag;
-        info.style.color = 'var(--muted)';
+        _addStatusMsg('Sin candidatos nuevos', 'dim');
       }
-      setTimeout(() => { info.style.color = 'var(--muted)'; }, 8000);
-
-      _addStatusMsg('Modelo usado: ' + (data.model_used || 'desconocido'), 'ok');
-      _addStatusMsg(provCount + ' proveedores encontrados' + (data.researched_count != null ? ', ' + data.researched_count + ' investigados en profundidad' : ''), 'ok');
+      // A-03: NO listar modelos individuales
       for (const p of _discoveredProviders) {
-        const researched = p.research_data ? ' [investigado]' : '';
-        _addStatusMsg('  - ' + (p.display_name || p.name) + researched, '');
+        _addStatusMsg('  - ' + (p.display_name || p.name), '');
       }
       if (data.filtered_by_url && data.filtered_by_url.length > 0) {
         _addStatusMsg('Filtrados por URL (ya instalados):', 'warn');
         for (const f of data.filtered_by_url) {
           _addStatusMsg('  x ' + f, 'warn');
         }
-      } else {
-        _addStatusMsg('Filtrados por URL (ya instalados): ninguno (todos son nuevos)', 'dim');
       }
     } else {
       _addStatusMsg('Error: ' + (data.error || 'Desconocido'), 'err');
@@ -3310,13 +3452,14 @@ function _loadDiscoveredProvider(name) {
   const prov = _discoveredProviders.find(p => p.name === name);
   if (!prov) return;
 
-  // Create a fake provider object compatible with _selectedProvider
+  // A-02: crear objeto compatible con _selectedProvider usando formato catálogo
   _selectedProvider = {
     name: prov.name,
     display_name: prov.display_name || prov.name,
     base_url: prov.base_url || '',
-    prefix: '',
-    confidence: 70,
+    env_key: prov.env_key || '',
+    prefix: prov.prefix || '',
+    confidence: prov.confidence || 68,
     free_tier_info: prov.free_tier_info || '—',
     signup_url: prov.signup_url || '',
     docs_url: '',
@@ -3329,28 +3472,46 @@ function _loadDiscoveredProvider(name) {
 
   // Fill form
   document.getElementById('instName').value = _selectedProvider.display_name;
-  document.getElementById('instBaseUrlCustomInput').value = prov.base_url || '';
-  document.getElementById('instBaseUrl').value = '';
-  document.getElementById('instPrefix').value = '';
-  document.getElementById('instConfidence').value = 70;
+  document.getElementById('instBaseUrl').value = prov.base_url || '';
+  document.getElementById('instPrefix').value = prov.prefix || '';
+  document.getElementById('instConfidence').value = prov.confidence || 68;
   document.getElementById('instFreeTier').textContent = prov.free_tier_info || '—';
-  document.getElementById('instDocsLink').style.display = 'none';
 
-  // Show custom base URL field (discovered providers always use custom)
-  document.getElementById('instBaseUrlCustom').style.display = '';
-
-  // API key
+  // B-03: tooltip en campo API Key con variable de entorno
   const keyInput = document.getElementById('instApiKey');
   keyInput.value = '';
   keyInput.readOnly = false;
-  keyInput.placeholder = 'Pega tu API key aqui...';
+  if (prov.env_key) {
+    keyInput.title = 'Variable de entorno: ' + prov.env_key;
+    keyInput.placeholder = 'Pega tu ' + prov.env_key + ' aqui...';
+  } else {
+    keyInput.title = 'Pega aquí la clave de acceso que obtuviste del proveedor';
+    keyInput.placeholder = 'Pega tu API key aqui...';
+  }
+
+  // B-02: botón docs para candidatos investigados
+  const docsBtn = document.getElementById('instDocsLink');
+  if (prov.research_data) {
+    _researchDone = true;
+    _selectedProvider._docsHtml = _renderResearchRows(prov.research_data);
+    docsBtn.style.display = '';
+    docsBtn.href = '#';
+    docsBtn.title = 'Ver resumen de la investigacion';
+    docsBtn.onclick = function(e) {
+      e.preventDefault();
+      _showDocsModal(_selectedProvider.display_name, _selectedProvider._docsHtml);
+    };
+  } else {
+    docsBtn.style.display = 'none';
+    docsBtn.onclick = null;
+  }
 
   // Signup
   const signupLink = document.getElementById('instSignupLink');
   if (prov.signup_url) {
     signupLink.href = prov.signup_url;
     signupLink.style.display = '';
-    signupLink.textContent = 'Obtener API Key \u2197';
+    signupLink.textContent = 'Obtener API Key ↗';
     document.getElementById('instSignupHint').textContent = 'Registrate en el sitio del proveedor para obtener tu API key.';
   } else {
     signupLink.style.display = 'none';
@@ -3360,15 +3521,6 @@ function _loadDiscoveredProvider(name) {
   // Show config section
   document.getElementById('instConfigSection').style.display = '';
   document.getElementById('instLogSection').style.display = 'none';
-  document.getElementById('instResearchSection').style.display = 'none';
-
-  // If research data came with the discover response, mark as done
-  if (prov.research_data) {
-    _researchDone = true;
-    const content = document.getElementById('instResearch');
-    content.innerHTML = _renderResearchRows(prov.research_data);
-    document.getElementById('instResearchSection').style.display = '';
-  }
 
   _updateButtons(false, false, prov.free_tier_info);
 }
